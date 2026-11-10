@@ -10,11 +10,17 @@
 #include <signal.h>
 #include <errno.h>
 
-#define HIST_MAX 100
-#define LINE_MAX_LEN 4096
+#define KEY_EOT           4
+#define KEY_BS            '\b'
+#define KEY_TAB           '\t'
+#define KEY_ESC           '\033'
+#define KEY_PRINT_MIN     32
+#define KEY_DEL           127
+#define DSR_TIMEOUT_MS    50
+#define ESC_TIMEOUT_MS    25
+#define TAB_PREF_MAX      256
+#define TAB_PATH_MAX      1024
 
-static char hist[HIST_MAX][LINE_MAX_LEN];
-static int hist_count = 0;
 static volatile sig_atomic_t got_sigint = 0;
 static volatile sig_atomic_t got_sigterm = 0;
 
@@ -32,6 +38,17 @@ static void sigterm_handler(int sig){
     errno = saved;
 }
 
+static char* term_strdup(const char *s){
+    size_t len = strlen(s) + 1;
+    char *p = (char*)malloc(len);
+    if(!p){
+        perror("mysh: malloc");
+        exit(EXIT_ERR);
+    }
+    memcpy(p, s, len);
+    return p;
+}
+
 void init_terminal_signals(int interactive){
     if(!interactive) return;
     struct sigaction sa;
@@ -46,17 +63,34 @@ void init_terminal_signals(int interactive){
     sigaction(SIGPIPE, &sa, NULL);
 }
 
-void history_add(const char *line){
-    if(!line || line[0] == '\0') return;
+void history_init(struct TermHistory *h){
+    if(!h) return;
+    memset(h, 0, sizeof(*h));
+}
+
+void history_add(struct TermHistory *h, const char *line){
+    if(!h || !line || line[0] == '\0') return;
     if(strchr(line, '\n') != NULL) return;
-    if(hist_count > 0 && strcmp(hist[hist_count - 1], line) == 0) return;
-    if(hist_count < HIST_MAX){
-        snprintf(hist[hist_count], LINE_MAX_LEN, "%s", line);
-        hist_count++;
+    if(h->count > 0 && strcmp(h->items[h->count - 1], line) == 0) return;
+
+    if(h->count < HIST_MAX){
+        h->items[h->count++] = term_strdup(line);
     } else {
-        for(int i = 1; i < HIST_MAX; i++) strcpy(hist[i - 1], hist[i]);
-        snprintf(hist[HIST_MAX - 1], LINE_MAX_LEN, "%s", line);
+        free(h->items[0]);
+        for(int i = 1; i < HIST_MAX; i++){
+            h->items[i - 1] = h->items[i];
+        }
+        h->items[HIST_MAX - 1] = term_strdup(line);
     }
+}
+
+void history_free(struct TermHistory *h){
+    if(!h) return;
+    for(int i = 0; i < h->count; i++){
+        free(h->items[i]);
+        h->items[i] = NULL;
+    }
+    h->count = 0;
 }
 
 static int is_utf8_cont(unsigned char c){
@@ -135,9 +169,7 @@ static int check_line_incomplete(char *buf, int *len){
                 at_word_start = 0;
                 expect_cmd = 0;
                 trailing_cont_op = 0;
-            } else if(c == ' ' || c == '\t'){
-                at_word_start = 1;
-            } else if(c == '\r'){
+            } else if(c == ' ' || c == '\t' || c == '\r'){
                 at_word_start = 1;
             } else if(c == '\n'){
                 at_word_start = 1;
@@ -151,6 +183,9 @@ static int check_line_incomplete(char *buf, int *len){
                 if(i + 1 < *len && buf[i + 1] == '&'){
                     i++;
                     trailing_cont_op = 1;
+                } else if(i + 1 < *len && buf[i + 1] == '>'){
+                    i++;
+                    trailing_cont_op = 0;
                 } else {
                     trailing_cont_op = 0;
                 }
@@ -187,7 +222,7 @@ static int check_line_incomplete(char *buf, int *len){
                     buf[*len] = '\0';
                     return 1;
                 }
-                if(buf[i + 1] == '"' || buf[i + 1] == '\\'){
+                if(buf[i + 1] == '"' || buf[i + 1] == '\\' || buf[i + 1] == '$'){
                     i++;
                 }
             } else if(c == '"'){
@@ -202,19 +237,36 @@ static int check_line_incomplete(char *buf, int *len){
     return 0;
 }
 
+static int cmp_str_ptr(const void *a, const void *b){
+    const char *sa = *(const char *const *)a;
+    const char *sb = *(const char *const *)b;
+    return strcmp(sa, sb);
+}
+
+static int is_dir_entry(const char *dir_path, const char *name){
+    char full_path[TAB_PATH_MAX];
+    if(strcmp(dir_path, "/") == 0){
+        snprintf(full_path, sizeof(full_path), "/%s", name);
+    } else {
+        snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, name);
+    }
+    struct stat st;
+    return (stat(full_path, &st) == 0 && S_ISDIR(st.st_mode));
+}
+
 static void handle_tab(char *buf, int *len, int *pos, int limit){
     int start = *pos;
     while(start > 0 && !is_tab_stop(buf[start - 1])){
         start--;
     }
     int plen = *pos - start;
-    if(plen < 0 || plen >= 255) return;
+    if(plen < 0 || plen >= TAB_PREF_MAX - 1) return;
 
-    char pref[256];
+    char pref[TAB_PREF_MAX];
     memcpy(pref, buf + start, (size_t)plen);
     pref[plen] = '\0';
 
-    char dir_path[256] = ".";
+    char dir_path[TAB_PREF_MAX] = ".";
     const char *file_pref = pref;
     const char *slash = strrchr(pref, '/');
     if(slash != NULL){
@@ -231,57 +283,159 @@ static void handle_tab(char *buf, int *len, int *pos, int limit){
 
     DIR *d = opendir(dir_path);
     if(d == NULL) return;
+
+    char **matches = NULL;
+    int mcnt = 0;
+    int mcap = 0;
+
     struct dirent *e;
     while((e = readdir(d)) != NULL){
-        if(strcmp(e->d_name, ".") == 0) continue;
-        if(strcmp(e->d_name, "..") == 0) continue;
+        if(strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
         if(e->d_name[0] == '.' && file_pref[0] != '.') continue;
         if(strncmp(e->d_name, file_pref, fplen) == 0){
-            const char *add = e->d_name + fplen;
-            int alen = (int)strlen(add);
-            if(*len + alen + 2 < limit){
-                memmove(buf + *pos + alen, buf + *pos, (size_t)(*len - *pos + 1));
-                memcpy(buf + *pos, add, (size_t)alen);
-                *len += alen;
-                *pos += alen;
-
-                char full_path[1024];
-                if(strcmp(dir_path, "/") == 0){
-                    snprintf(full_path, sizeof(full_path), "/%s", e->d_name);
-                } else {
-                    snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, e->d_name);
-                }
-                struct stat st;
-                if(stat(full_path, &st) == 0 && S_ISDIR(st.st_mode)){
-                    memmove(buf + *pos + 1, buf + *pos, (size_t)(*len - *pos + 1));
-                    buf[*pos] = '/';
-                    (*len)++;
-                    (*pos)++;
-                }
+            if(mcnt >= mcap){
+                int ncap = (mcap == 0) ? 16 : mcap * 2;
+                char **tmp = (char**)realloc(matches, sizeof(char*) * (size_t)ncap);
+                if(!tmp) break;
+                matches = tmp;
+                mcap = ncap;
             }
-            break;
+            matches[mcnt++] = term_strdup(e->d_name);
         }
     }
     closedir(d);
+
+    if(mcnt == 0){
+        free(matches);
+        return;
+    }
+
+    if(mcnt == 1){
+        const char *add = matches[0] + fplen;
+        int alen = (int)strlen(add);
+        if(*len + alen + 2 < limit){
+            memmove(buf + *pos + alen, buf + *pos, (size_t)(*len - *pos + 1));
+            memcpy(buf + *pos, add, (size_t)alen);
+            *len += alen;
+            *pos += alen;
+
+            if(is_dir_entry(dir_path, matches[0])){
+                memmove(buf + *pos + 1, buf + *pos, (size_t)(*len - *pos + 1));
+                buf[*pos] = '/';
+                (*len)++;
+                (*pos)++;
+            }
+        }
+    } else {
+        qsort(matches, (size_t)mcnt, sizeof(char*), cmp_str_ptr);
+
+        size_t lcp = strlen(matches[0]);
+        for(int i = 1; i < mcnt; i++){
+            size_t k = 0;
+            while(k < lcp && matches[i][k] == matches[0][k]) k++;
+            lcp = k;
+        }
+
+        if(lcp > fplen){
+            int alen = (int)(lcp - fplen);
+            if(*len + alen + 1 < limit){
+                memmove(buf + *pos + alen, buf + *pos, (size_t)(*len - *pos + 1));
+                memcpy(buf + *pos, matches[0] + fplen, (size_t)alen);
+                *len += alen;
+                *pos += alen;
+            }
+        }
+
+        putchar('\n');
+        for(int i = 0; i < mcnt; i++){
+            printf("%s%s%s", matches[i],
+                   is_dir_entry(dir_path, matches[i]) ? "/" : "",
+                   (i + 1 < mcnt) ? "  " : "\n");
+        }
+        fflush(stdout);
+    }
+
+    for(int i = 0; i < mcnt; i++){
+        free(matches[i]);
+    }
+    free(matches);
 }
 
 static int read_byte_timeout(char *out, int timeout_ms){
     struct pollfd pfd;
     pfd.fd = STDIN_FILENO;
     pfd.events = POLLIN;
-    int r = poll(&pfd, 1, timeout_ms);
+    int r;
+    while((r = poll(&pfd, 1, timeout_ms)) == -1 && errno == EINTR){
+    }
     if(r <= 0) return 0;
-    ssize_t n = read(STDIN_FILENO, out, 1);
+    ssize_t n;
+    while((n = read(STDIN_FILENO, out, 1)) == -1 && errno == EINTR){
+    }
     return (n == 1) ? 1 : 0;
 }
 
-static void handle_escape_seq(const char *prompt, char *buf, int *len, int *pos, int *h_idx, int avail){
+static void ensure_cursor_bol(char *prebuf, int *prelen, int premax){
+    if(!isatty(STDIN_FILENO) || !isatty(STDOUT_FILENO)) return;
+
+    const char *dsr = "\033[6n";
+    ssize_t wr = write(STDOUT_FILENO, dsr, 4);
+    if(wr != 4) return;
+
+    char ch = 0;
+    int state = 0;
+    int col = 0;
+    int steps = 0;
+
+    while(steps < 64 && read_byte_timeout(&ch, DSR_TIMEOUT_MS)){
+        steps++;
+        if(state == 0){
+            if(ch == KEY_ESC){
+                state = 1;
+            } else if(*prelen < premax){
+                prebuf[(*prelen)++] = ch;
+            }
+        } else if(state == 1){
+            if(ch == '['){
+                state = 2;
+            } else {
+                if(*prelen < premax) prebuf[(*prelen)++] = KEY_ESC;
+                if(*prelen < premax) prebuf[(*prelen)++] = ch;
+                state = 0;
+            }
+        } else if(state == 2){
+            if(ch >= '0' && ch <= '9'){
+                continue;
+            } else if(ch == ';'){
+                col = 0;
+                state = 3;
+            } else {
+                break;
+            }
+        } else if(state == 3){
+            if(ch >= '0' && ch <= '9'){
+                col = col * 10 + (ch - '0');
+            } else if(ch == 'R'){
+                if(col > 1){
+                    ssize_t nl = write(STDOUT_FILENO, "\n", 1);
+                    (void)nl;
+                }
+                break;
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+static void handle_escape_seq(const struct TermHistory *h, const char *prompt,
+                              char *buf, int *len, int *pos, int *h_idx, int avail){
     char s0 = 0;
-    if(!read_byte_timeout(&s0, 25)) return;
+    if(!read_byte_timeout(&s0, ESC_TIMEOUT_MS)) return;
 
     if(s0 == 'O'){
         char s1 = 0;
-        if(!read_byte_timeout(&s1, 25)) return;
+        if(!read_byte_timeout(&s1, ESC_TIMEOUT_MS)) return;
         if(s1 == 'H'){
             *pos = 0;
             redraw(prompt, buf, *len, *pos);
@@ -298,7 +452,7 @@ static void handle_escape_seq(const char *prompt, char *buf, int *len, int *pos,
     int slen = 0;
     while(slen < 15){
         char ch = 0;
-        if(!read_byte_timeout(&ch, 25)) break;
+        if(!read_byte_timeout(&ch, ESC_TIMEOUT_MS)) break;
         seq[slen++] = ch;
         if((unsigned char)ch >= 0x40 && (unsigned char)ch <= 0x7E) break;
     }
@@ -306,23 +460,23 @@ static void handle_escape_seq(const char *prompt, char *buf, int *len, int *pos,
 
     char final = seq[slen - 1];
     if(slen == 1){
-        if(final == 'A'){
+        if(final == 'A' && h){
             if(*h_idx > 0 && avail > 1){
                 (*h_idx)--;
-                snprintf(buf, (size_t)avail, "%s", hist[*h_idx]);
+                snprintf(buf, (size_t)avail, "%s", h->items[*h_idx]);
                 *len = (int)strlen(buf);
                 *pos = *len;
                 redraw(prompt, buf, *len, *pos);
             }
-        } else if(final == 'B'){
-            if(*h_idx < hist_count - 1 && avail > 1){
+        } else if(final == 'B' && h){
+            if(*h_idx < h->count - 1 && avail > 1){
                 (*h_idx)++;
-                snprintf(buf, (size_t)avail, "%s", hist[*h_idx]);
+                snprintf(buf, (size_t)avail, "%s", h->items[*h_idx]);
                 *len = (int)strlen(buf);
                 *pos = *len;
                 redraw(prompt, buf, *len, *pos);
-            } else if(*h_idx == hist_count - 1){
-                *h_idx = hist_count;
+            } else if(*h_idx == h->count - 1){
+                *h_idx = h->count;
                 buf[0] = '\0';
                 *len = 0;
                 *pos = 0;
@@ -367,7 +521,152 @@ static void handle_escape_seq(const char *prompt, char *buf, int *len, int *pos,
     }
 }
 
-int read_command_line(char *out, int max_len, int interactive, const char *prompt){
+int read_heredoc_line(char *out, int max_len, int interactive, const char *prompt){
+    if(!out || max_len <= 1) return -1;
+    out[0] = '\0';
+    int limit = (max_len < LINE_MAX_LEN) ? max_len : LINE_MAX_LEN;
+
+    if(!interactive){
+        int i = 0;
+        char c;
+        while(1){
+            ssize_t r = read(STDIN_FILENO, &c, 1);
+            if(r == -1){
+                if(errno == EINTR) continue;
+                return -1;
+            }
+            if(r == 0){
+                out[i] = '\0';
+                return (i == 0) ? -1 : i;
+            }
+            if(c == '\0') return -2;
+            if(c == '\n'){
+                if(i > 0 && out[i - 1] == '\r') i--;
+                out[i] = '\0';
+                return i;
+            }
+            if(i >= limit - 1){
+                fprintf(stderr, "mysh: heredoc: превышена максимальная длина строки\n");
+                return -2;
+            }
+            out[i++] = c;
+        }
+    }
+
+    struct sigaction sa_int, sa_term, sa_old_int, sa_old_term, sa_old_hup;
+    memset(&sa_int, 0, sizeof(sa_int));
+    sa_int.sa_handler = sigint_handler;
+    sigemptyset(&sa_int.sa_mask);
+    sigaction(SIGINT, &sa_int, &sa_old_int);
+
+    memset(&sa_term, 0, sizeof(sa_term));
+    sa_term.sa_handler = sigterm_handler;
+    sigemptyset(&sa_term.sa_mask);
+    sigaction(SIGTERM, &sa_term, &sa_old_term);
+    sigaction(SIGHUP, &sa_term, &sa_old_hup);
+
+    got_sigint = 0;
+    got_sigterm = 0;
+
+    struct termios old, new_t;
+    if(tcgetattr(STDIN_FILENO, &old) == -1){
+        sigaction(SIGINT, &sa_old_int, NULL);
+        sigaction(SIGTERM, &sa_old_term, NULL);
+        sigaction(SIGHUP, &sa_old_hup, NULL);
+        return -1;
+    }
+    new_t = old;
+    new_t.c_lflag &= (tcflag_t)~(ICANON | ECHO);
+    new_t.c_cc[VMIN] = 1;
+    new_t.c_cc[VTIME] = 0;
+    tcsetattr(STDIN_FILENO, TCSANOW, &new_t);
+
+    char buf[LINE_MAX_LEN] = {0};
+    int len = 0;
+    int pos = 0;
+    int dummy_idx = 0;
+    const char *p = prompt ? prompt : "> ";
+    redraw(p, buf, len, pos);
+
+    int ret = -1;
+    char c;
+    while(1){
+        ssize_t n = read(STDIN_FILENO, &c, 1);
+        if(n == -1){
+            if(errno == EINTR){
+                if(got_sigint){
+                    puts("^C");
+                    ret = -2;
+                    break;
+                }
+                if(got_sigterm){
+                    ret = -1;
+                    break;
+                }
+                continue;
+            }
+            ret = -1;
+            break;
+        }
+        if(n == 0){
+            if(len == 0){
+                puts("");
+                ret = -1;
+            } else {
+                putchar('\n');
+                ret = len;
+            }
+            break;
+        }
+        if(c == KEY_EOT){
+            if(len == 0){
+                puts("");
+                ret = -1;
+                break;
+            }
+            continue;
+        }
+        if(c == '\n' || c == '\r'){
+            putchar('\n');
+            ret = len;
+            break;
+        }
+        if(c == KEY_DEL || c == KEY_BS){
+            if(pos > 0){
+                int prev = pos - 1;
+                while(prev > 0 && is_utf8_cont((unsigned char)buf[prev])) prev--;
+                int d = pos - prev;
+                memmove(buf + prev, buf + pos, (size_t)(len - pos + 1));
+                pos = prev;
+                len -= d;
+                redraw(p, buf, len, pos);
+            }
+            continue;
+        }
+        if(c == KEY_ESC){
+            handle_escape_seq(NULL, p, buf, &len, &pos, &dummy_idx, limit);
+            continue;
+        }
+        if((c == KEY_TAB || (unsigned char)c >= KEY_PRINT_MIN) && len < limit - 1){
+            memmove(buf + pos + 1, buf + pos, (size_t)(len - pos + 1));
+            buf[pos] = c;
+            pos++;
+            len++;
+            redraw(p, buf, len, pos);
+        }
+    }
+
+    tcsetattr(STDIN_FILENO, TCSANOW, &old);
+    sigaction(SIGINT, &sa_old_int, NULL);
+    sigaction(SIGTERM, &sa_old_term, NULL);
+    sigaction(SIGHUP, &sa_old_hup, NULL);
+    if(ret >= 0){
+        snprintf(out, (size_t)max_len, "%s", buf);
+    }
+    return ret;
+}
+
+int read_command_line(struct TermHistory *h, char *out, int max_len, int interactive, const char *prompt){
     if(!out || max_len <= 1) return -1;
     out[0] = '\0';
     int limit = (max_len < LINE_MAX_LEN) ? max_len : LINE_MAX_LEN;
@@ -393,9 +692,7 @@ int read_command_line(char *out, int max_len, int interactive, const char *promp
                 if(i > 0 && out[i - 1] == '\r') i--;
                 out[i] = '\0';
                 int cont = check_line_incomplete(out, &i);
-                if(cont == 1){
-                    continue;
-                }
+                if(cont == 1) continue;
                 if(cont == 2){
                     if(i >= limit - 1){
                         fprintf(stderr, "mysh: lexer: превышена максимальная длина строки\n");
@@ -421,13 +718,11 @@ int read_command_line(char *out, int max_len, int interactive, const char *promp
     memset(&sa_int, 0, sizeof(sa_int));
     sa_int.sa_handler = sigint_handler;
     sigemptyset(&sa_int.sa_mask);
-    sa_int.sa_flags = 0;
     sigaction(SIGINT, &sa_int, &sa_old_int);
 
     memset(&sa_term, 0, sizeof(sa_term));
     sa_term.sa_handler = sigterm_handler;
     sigemptyset(&sa_term.sa_mask);
-    sa_term.sa_flags = 0;
     sigaction(SIGTERM, &sa_term, &sa_old_term);
     sigaction(SIGHUP, &sa_term, &sa_old_hup);
 
@@ -447,12 +742,17 @@ int read_command_line(char *out, int max_len, int interactive, const char *promp
     new_t.c_cc[VTIME] = 0;
     tcsetattr(STDIN_FILENO, TCSANOW, &new_t);
 
+    char prebuf[64];
+    int prelen = 0;
+    int prepos = 0;
+    ensure_cursor_bol(prebuf, &prelen, (int)sizeof(prebuf));
+
     char full_buf[LINE_MAX_LEN] = {0};
     int full_len = 0;
     char buf[LINE_MAX_LEN] = {0};
     int len = 0;
     int pos = 0;
-    int h_idx = hist_count;
+    int h_idx = h ? h->count : 0;
     const char *base_prompt = prompt ? prompt : "mysh> ";
     const char *cur_prompt = base_prompt;
 
@@ -460,7 +760,13 @@ int read_command_line(char *out, int max_len, int interactive, const char *promp
 
     char c;
     while(1){
-        ssize_t n = read(STDIN_FILENO, &c, 1);
+        ssize_t n;
+        if(prepos < prelen){
+            c = prebuf[prepos++];
+            n = 1;
+        } else {
+            n = read(STDIN_FILENO, &c, 1);
+        }
         if(n == -1){
             if(errno == EINTR){
                 if(got_sigterm){
@@ -478,7 +784,7 @@ int read_command_line(char *out, int max_len, int interactive, const char *promp
                     buf[0] = '\0';
                     len = 0;
                     pos = 0;
-                    h_idx = hist_count;
+                    h_idx = h ? h->count : 0;
                     cur_prompt = base_prompt;
                     redraw(cur_prompt, buf, len, pos);
                 }
@@ -506,7 +812,7 @@ int read_command_line(char *out, int max_len, int interactive, const char *promp
             putchar('\n');
             break;
         }
-        if(c == 4){
+        if(c == KEY_EOT){
             if(len == 0 && full_len == 0){
                 puts("");
                 tcsetattr(STDIN_FILENO, TCSANOW, &old);
@@ -563,7 +869,7 @@ int read_command_line(char *out, int max_len, int interactive, const char *promp
             }
             break;
         }
-        if(c == 127 || c == '\b'){
+        if(c == KEY_DEL || c == KEY_BS){
             if(pos > 0){
                 int prev = pos - 1;
                 while(prev > 0 && is_utf8_cont((unsigned char)buf[prev])) prev--;
@@ -575,16 +881,16 @@ int read_command_line(char *out, int max_len, int interactive, const char *promp
             }
             continue;
         }
-        if(c == '\t'){
+        if(c == KEY_TAB){
             handle_tab(buf, &len, &pos, limit - full_len);
             redraw(cur_prompt, buf, len, pos);
             continue;
         }
-        if(c == '\033'){
-            handle_escape_seq(cur_prompt, buf, &len, &pos, &h_idx, limit - full_len);
+        if(c == KEY_ESC){
+            handle_escape_seq(h, cur_prompt, buf, &len, &pos, &h_idx, limit - full_len);
             continue;
         }
-        if((unsigned char)c >= 32 && full_len + len < limit - 1){
+        if((unsigned char)c >= KEY_PRINT_MIN && full_len + len < limit - 1){
             memmove(buf + pos + 1, buf + pos, (size_t)(len - pos + 1));
             buf[pos] = c;
             pos++;
@@ -598,6 +904,6 @@ int read_command_line(char *out, int max_len, int interactive, const char *promp
     sigaction(SIGTERM, &sa_old_term, NULL);
     sigaction(SIGHUP, &sa_old_hup, NULL);
     snprintf(out, (size_t)max_len, "%s", full_buf);
-    history_add(out);
+    history_add(h, out);
     return full_len;
 }
