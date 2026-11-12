@@ -1,0 +1,14 @@
+mysh
+*.o
+a.out
+core
+core.*
+vgcore.*
+*.dSYM/
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
+.DS_Store
+tests/
