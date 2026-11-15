@@ -13,6 +13,12 @@ enum TokType {
     TOK_REDIR_IN,
     TOK_REDIR_OUT,
     TOK_REDIR_APP,
+    TOK_REDIR_DUP_IN,
+    TOK_REDIR_DUP_OUT,
+    TOK_REDIR_BOTH,
+    TOK_REDIR_HEREDOC,
+    TOK_REDIR_HEREDOC_STRIP,
+    TOK_REDIR_HERESTR,
     TOK_EOF
 };
 
@@ -21,6 +27,8 @@ struct Token {
     char *val;
     int was_quoted;
     int is_assign;
+    int redir_fd;
+    char *heredoc_body;
 };
 
 struct TokenList {
@@ -32,5 +40,6 @@ struct TokenList {
 int tokenize(const char *s, struct TokenList *list);
 void dump_tokens(const struct TokenList *list);
 void free_tokens(struct TokenList *list);
+void format_unmarked(const char *src, char *out, int out_sz);
 
 #endif
