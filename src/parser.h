@@ -3,11 +3,24 @@
 
 #include "lexer.h"
 
-enum RedirType { R_IN, R_OUT, R_APP };
+enum RedirType {
+    R_IN,
+    R_OUT,
+    R_APP,
+    R_DUP_IN,
+    R_DUP_OUT,
+    R_BOTH,
+    R_HEREDOC,
+    R_HEREDOC_STRIP,
+    R_HERESTR
+};
 
 struct Redir {
     enum RedirType type;
+    int fd;
     char *file;
+    char *body;
+    int quoted;
 };
 
 enum NodeType {
@@ -26,6 +39,7 @@ struct ListItem {
 struct Node {
     enum NodeType type;
     char **argv;
+    int *argv_quoted;
     int argc;
     struct Redir *redirs;
     int redir_cnt;

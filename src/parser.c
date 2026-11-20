@@ -1,4 +1,5 @@
 #include "parser.h"
+#include "shell.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,7 +19,7 @@ static void* xcalloc(size_t n, size_t sz){
     void *p = calloc(n, sz);
     if(!p){
         perror("mysh: calloc");
-        exit(1);
+        exit(EXIT_ERR);
     }
     return p;
 }
@@ -27,7 +28,7 @@ static void* xrealloc(void *ptr, size_t sz){
     void *p = realloc(ptr, sz);
     if(!p){
         perror("mysh: realloc");
-        exit(1);
+        exit(EXIT_ERR);
     }
     return p;
 }
@@ -58,19 +59,14 @@ static struct Token cur(struct Parser *p){
 
 static int is_redir(enum TokType t){
     if(t == TOK_REDIR_IN || t == TOK_REDIR_OUT) return 1;
-    if(t == TOK_REDIR_APP) return 1;
+    if(t == TOK_REDIR_APP || t == TOK_REDIR_DUP_IN) return 1;
+    if(t == TOK_REDIR_DUP_OUT || t == TOK_REDIR_BOTH) return 1;
+    if(t == TOK_REDIR_HEREDOC || t == TOK_REDIR_HEREDOC_STRIP) return 1;
+    if(t == TOK_REDIR_HERESTR) return 1;
     return 0;
 }
 
-static int is_pipe_rhs_invalid(enum TokType t){
-    if(t == TOK_EOF || t == TOK_SEMI) return 1;
-    if(t == TOK_BG || t == TOK_RPAREN) return 1;
-    if(t == TOK_PIPE || t == TOK_AND) return 1;
-    if(t == TOK_OR) return 1;
-    return 0;
-}
-
-static int is_andor_rhs_invalid(enum TokType t){
+static int is_rhs_invalid(enum TokType t){
     if(t == TOK_EOF || t == TOK_SEMI) return 1;
     if(t == TOK_BG || t == TOK_RPAREN) return 1;
     if(t == TOK_PIPE || t == TOK_AND) return 1;
@@ -84,7 +80,8 @@ static int is_unsupported_keyword(const char *w){
         "for", "in", "while", "until", "do", "done",
         "case", "esac", "select", "function",
         "{", "}", "[[", "]]", "!",
-        "export", "set", "unset", "alias", "trap", NULL
+        "export", "set", "unset", "alias", "trap",
+        NULL
     };
     for(int i = 0; kw[i] != NULL; i++){
         if(strcmp(w, kw[i]) == 0) return 1;
@@ -92,23 +89,46 @@ static int is_unsupported_keyword(const char *w){
     return 0;
 }
 
+static int is_dev_net_path(const char *s){
+    if(!s) return 0;
+    if(strncmp(s, "/dev/tcp/", 9) == 0) return 1;
+    if(strncmp(s, "/dev/udp/", 9) == 0) return 1;
+    return 0;
+}
+
+static enum RedirType tok_to_redir(enum TokType t){
+    if(t == TOK_REDIR_IN) return R_IN;
+    if(t == TOK_REDIR_OUT) return R_OUT;
+    if(t == TOK_REDIR_APP) return R_APP;
+    if(t == TOK_REDIR_DUP_IN) return R_DUP_IN;
+    if(t == TOK_REDIR_DUP_OUT) return R_DUP_OUT;
+    if(t == TOK_REDIR_BOTH) return R_BOTH;
+    if(t == TOK_REDIR_HEREDOC) return R_HEREDOC;
+    if(t == TOK_REDIR_HEREDOC_STRIP) return R_HEREDOC_STRIP;
+    return R_HERESTR;
+}
+
 static int parse_redir(struct Parser *p, struct Node *n){
-    enum TokType t = cur(p).type;
+    struct Token op_tok = cur(p);
     p->pos++;
     if(cur(p).type != TOK_WORD){
-        set_parse_err(p, "ожидалось имя файла после оператора перенаправления");
+        set_parse_err(p, "ожидалось слово после оператора перенаправления");
         return -1;
     }
-    if(strncmp(cur(p).val, "/dev/tcp/", 9) == 0 || strncmp(cur(p).val, "/dev/udp/", 9) == 0){
-        set_parse_err(p, "пути /dev/tcp и /dev/udp не входят в базу");
+
+    struct Token arg_tok = cur(p);
+    if(is_dev_net_path(arg_tok.val)){
+        set_parse_err(p, "сетевые пути '/dev/tcp' и '/dev/udp' не поддерживаются");
         return -1;
     }
 
     n->redirs = (struct Redir*)xrealloc(n->redirs, sizeof(struct Redir) * (size_t)(n->redir_cnt + 1));
-    if(t == TOK_REDIR_IN) n->redirs[n->redir_cnt].type = R_IN;
-    else if(t == TOK_REDIR_OUT) n->redirs[n->redir_cnt].type = R_OUT;
-    else n->redirs[n->redir_cnt].type = R_APP;
-    n->redirs[n->redir_cnt].file = xstrdup(cur(p).val);
+    struct Redir *r = &n->redirs[n->redir_cnt];
+    r->type = tok_to_redir(op_tok.type);
+    r->fd = op_tok.redir_fd;
+    r->file = xstrdup(arg_tok.val);
+    r->body = arg_tok.heredoc_body ? xstrdup(arg_tok.heredoc_body) : NULL;
+    r->quoted = arg_tok.was_quoted;
     n->redir_cnt++;
     p->pos++;
     return 0;
@@ -168,19 +188,21 @@ static struct Node* parse_command(struct Parser *p){
             }
         } else {
             if(sim->argc == 0){
-                if(!cur(p).was_quoted && is_unsupported_keyword(cur(p).val)){
-                    set_parse_err(p, "управляющая конструкция или команда не входит в базу");
+                if(!cur(p).was_quoted && cur(p).is_assign){
+                    set_parse_err(p, "присваивание переменных не поддерживается");
                     free_ast(sim);
                     return NULL;
                 }
-                if(cur(p).is_assign){
-                    set_parse_err(p, "присваивание переменных ИМЯ=значение не входит в базу");
+                if(!cur(p).was_quoted && is_unsupported_keyword(cur(p).val)){
+                    set_parse_err(p, "управляющая конструкция или команда не поддерживается");
                     free_ast(sim);
                     return NULL;
                 }
             }
             sim->argv = (char**)xrealloc(sim->argv, sizeof(char*) * (size_t)(sim->argc + 2));
+            sim->argv_quoted = (int*)xrealloc(sim->argv_quoted, sizeof(int) * (size_t)(sim->argc + 1));
             sim->argv[sim->argc] = xstrdup(cur(p).val);
+            sim->argv_quoted[sim->argc] = cur(p).was_quoted;
             sim->argc++;
             sim->argv[sim->argc] = NULL;
             p->pos++;
@@ -217,7 +239,7 @@ static struct Node* parse_pipeline(struct Parser *p){
 
     while(cur(p).type == TOK_PIPE){
         p->pos++;
-        if(is_pipe_rhs_invalid(cur(p).type)){
+        if(is_rhs_invalid(cur(p).type)){
             set_parse_err(p, "ожидалась команда после оператора '|'");
             free_ast(pipe_n);
             return NULL;
@@ -240,7 +262,7 @@ static struct Node* parse_and_or(struct Parser *p){
     while(cur(p).type == TOK_AND || cur(p).type == TOK_OR){
         int op = cur(p).type;
         p->pos++;
-        if(is_andor_rhs_invalid(cur(p).type)){
+        if(is_rhs_invalid(cur(p).type)){
             set_parse_err(p, "ожидалась команда после оператора '&&' или '||'");
             free_ast(left);
             return NULL;
@@ -324,7 +346,7 @@ struct Node* parse_tokens(const struct TokenList *tl, int *err){
         }
         fprintf(stderr, "mysh: syntax: %s\n", p.err_msg);
         free_ast(root);
-        if(err) *err = 2;
+        if(err) *err = EXIT_SYNTAX;
         return NULL;
     }
     return root;
@@ -333,7 +355,13 @@ struct Node* parse_tokens(const struct TokenList *tl, int *err){
 static const char* redir_str(enum RedirType t){
     if(t == R_IN) return "<";
     if(t == R_OUT) return ">";
-    return ">>";
+    if(t == R_APP) return ">>";
+    if(t == R_DUP_IN) return "<&";
+    if(t == R_DUP_OUT) return ">&";
+    if(t == R_BOTH) return "&>";
+    if(t == R_HEREDOC) return "<<";
+    if(t == R_HEREDOC_STRIP) return "<<-";
+    return "<<<";
 }
 
 void dump_ast(const struct Node *n, int depth){
@@ -341,15 +369,23 @@ void dump_ast(const struct Node *n, int depth){
     for(int i = 0; i < depth; i++) printf("  ");
     if(n->type == NODE_SIMPLE){
         printf("SIMPLE:");
-        for(int i = 0; i < n->argc; i++) printf(" '%s'", n->argv[i]);
+        for(int i = 0; i < n->argc; i++){
+            char plain[512];
+            format_unmarked(n->argv[i], plain, (int)sizeof(plain));
+            printf(" '%s'", plain);
+        }
         for(int i = 0; i < n->redir_cnt; i++){
-            printf(" [redir %s '%s']", redir_str(n->redirs[i].type), n->redirs[i].file);
+            char plain[512];
+            format_unmarked(n->redirs[i].file, plain, (int)sizeof(plain));
+            printf(" [redir %d%s '%s']", n->redirs[i].fd, redir_str(n->redirs[i].type), plain);
         }
         puts("");
     } else if(n->type == NODE_SUBSHELL){
         printf("SUBSHELL:");
         for(int i = 0; i < n->redir_cnt; i++){
-            printf(" [redir %s '%s']", redir_str(n->redirs[i].type), n->redirs[i].file);
+            char plain[512];
+            format_unmarked(n->redirs[i].file, plain, (int)sizeof(plain));
+            printf(" [redir %d%s '%s']", n->redirs[i].fd, redir_str(n->redirs[i].type), plain);
         }
         puts("");
         dump_ast(n->child, depth + 1);
@@ -374,7 +410,11 @@ void free_ast(struct Node *n){
     if(!n) return;
     for(int i = 0; i < n->argc; i++) free(n->argv[i]);
     free(n->argv);
-    for(int i = 0; i < n->redir_cnt; i++) free(n->redirs[i].file);
+    free(n->argv_quoted);
+    for(int i = 0; i < n->redir_cnt; i++){
+        free(n->redirs[i].file);
+        free(n->redirs[i].body);
+    }
     free(n->redirs);
     free_ast(n->child);
     for(int i = 0; i < n->cmd_cnt; i++) free_ast(n->cmds[i]);
