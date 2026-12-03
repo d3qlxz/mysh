@@ -1,20 +1,44 @@
 #include "exec.h"
+#include "redir.h"
 #include "builtins.h"
 #include "jobs.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <fcntl.h>
 #include <signal.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <errno.h>
 
-struct SavedStdio {
-    int fd[2];
-    int was_closed[2];
-};
+#define JOB_STR_BUF_SZ 256
+
+static void expand_argv(const struct ShellCtx *ctx, const struct Node *node, int *out_argc, char ***out_argv){
+    char **res = (char**)calloc((size_t)(node->argc + 1), sizeof(char*));
+    if(!res){
+        perror("mysh: calloc");
+        exit(EXIT_ERR);
+    }
+    int k = 0;
+    for(int i = 0; i < node->argc; i++){
+        int had_exp = (strchr(node->argv[i], EXP_MARK) != NULL);
+        char *val = expand_word(ctx, node->argv[i]);
+        if(had_exp && !node->argv_quoted[i] && val[0] == '\0'){
+            free(val);
+            continue;
+        }
+        res[k++] = val;
+    }
+    res[k] = NULL;
+    *out_argc = k;
+    *out_argv = res;
+}
+
+static void free_exp_argv(char **argv, int argc){
+    if(!argv) return;
+    for(int i = 0; i < argc; i++) free(argv[i]);
+    free(argv);
+}
 
 static void reset_child_signals(void){
     struct sigaction sa;
@@ -39,100 +63,11 @@ static void detach_subshell_tty(struct ShellCtx *ctx){
     ctx->job_control = 0;
 }
 
-static int safe_pipe(int pfd[2]){
-    if(pipe(pfd) == -1) return -1;
-    for(int k = 0; k < 2; k++){
-        if(pfd[k] < 3){
-            int nf = fcntl(pfd[k], F_DUPFD, 3);
-            if(nf == -1){
-                close(pfd[0]);
-                close(pfd[1]);
-                return -1;
-            }
-            close(pfd[k]);
-            pfd[k] = nf;
-        }
+static int dup2_retry_exec(int oldfd, int newfd){
+    int r;
+    while((r = dup2(oldfd, newfd)) == -1 && errno == EINTR){
     }
-    return 0;
-}
-
-static int redirect_devnull_stdin(void){
-    int fd = open("/dev/null", O_RDONLY);
-    if(fd == -1) return -1;
-    if(fd != STDIN_FILENO){
-        if(dup2(fd, STDIN_FILENO) == -1){
-            close(fd);
-            return -1;
-        }
-        close(fd);
-    }
-    return 0;
-}
-
-static int apply_redirs(const struct Redir *redirs, int count){
-    for(int i = 0; i < count; i++){
-        int fd = -1;
-        int target = -1;
-        if(redirs[i].type == R_IN){
-            fd = open(redirs[i].file, O_RDONLY);
-            target = STDIN_FILENO;
-        } else if(redirs[i].type == R_OUT){
-            fd = open(redirs[i].file, O_WRONLY | O_CREAT | O_TRUNC, 0666);
-            target = STDOUT_FILENO;
-        } else {
-            fd = open(redirs[i].file, O_WRONLY | O_CREAT | O_APPEND, 0666);
-            target = STDOUT_FILENO;
-        }
-        if(fd == -1){
-            fprintf(stderr, "mysh: %s: %s\n", redirs[i].file, strerror(errno));
-            return -1;
-        }
-        if(fd != target){
-            if(dup2(fd, target) == -1){
-                perror("mysh: dup2");
-                close(fd);
-                return -1;
-            }
-            close(fd);
-        }
-    }
-    return 0;
-}
-
-static int save_stdio(struct SavedStdio *s){
-    s->fd[0] = -1;
-    s->fd[1] = -1;
-    s->was_closed[0] = 0;
-    s->was_closed[1] = 0;
-
-    for(int k = 0; k < 2; k++){
-        int d = fcntl(k, F_DUPFD_CLOEXEC, 10);
-        if(d == -1){
-            if(errno == EBADF){
-                s->was_closed[k] = 1;
-            } else {
-                if(s->fd[0] != -1) close(s->fd[0]);
-                s->fd[0] = -1;
-                return -1;
-            }
-        } else {
-            s->fd[k] = d;
-        }
-    }
-    return 0;
-}
-
-static void restore_stdio(struct SavedStdio *s){
-    for(int k = 0; k < 2; k++){
-        if(s->fd[k] != -1){
-            dup2(s->fd[k], k);
-            close(s->fd[k]);
-            s->fd[k] = -1;
-        } else if(s->was_closed[k]){
-            close(k);
-            s->was_closed[k] = 0;
-        }
-    }
+    return r;
 }
 
 static void report_bg_job(const struct ShellCtx *ctx, int id, pid_t pid){
@@ -144,22 +79,22 @@ static void report_bg_job(const struct ShellCtx *ctx, int id, pid_t pid){
     }
 }
 
-static void exec_external(const struct Node *node){
-    const char *cmd = node->argv[0];
-    if(!cmd || cmd[0] == '\0'){
+static void exec_external(int argc, char **argv){
+    if(argc <= 0 || !argv || !argv[0] || argv[0][0] == '\0'){
         fprintf(stderr, "mysh: : команда не найдена\n");
-        _exit(127);
+        _exit(EXIT_NOT_FOUND);
     }
+    const char *cmd = argv[0];
 
     if(strchr(cmd, '/') != NULL){
         struct stat st;
         if(stat(cmd, &st) == 0 && S_ISDIR(st.st_mode)){
             fprintf(stderr, "mysh: %s: это каталог\n", cmd);
-            _exit(126);
+            _exit(EXIT_CANNOT_EXEC);
         }
     }
 
-    execvp(cmd, node->argv);
+    execvp(cmd, argv);
     int err = errno;
     if(err == ENOENT){
         if(strchr(cmd, '/') != NULL){
@@ -167,38 +102,69 @@ static void exec_external(const struct Node *node){
         } else {
             fprintf(stderr, "mysh: %s: команда не найдена\n", cmd);
         }
-        _exit(127);
+        _exit(EXIT_NOT_FOUND);
     }
     fprintf(stderr, "mysh: %s: %s\n", cmd, strerror(err));
-    _exit(126);
+    _exit(EXIT_CANNOT_EXEC);
 }
 
 static int exec_simple(struct ShellCtx *ctx, const struct Node *node, int bg){
-    if(!node || node->argc == 0) return 0;
+    if(!node || node->argc == 0) return EXIT_OK;
 
-    if(!bg && is_builtin(node->argv[0])){
-        struct SavedStdio saved;
+    int exp_argc = 0;
+    char **exp_argv = NULL;
+    expand_argv(ctx, node, &exp_argc, &exp_argv);
+
+    if(exp_argc == 0){
+        ctx->exit_warned = 0;
+        free_exp_argv(exp_argv, exp_argc);
         if(node->redir_cnt > 0){
-            if(save_stdio(&saved) == -1){
+            struct SavedFds saved;
+            if(save_redir_fds(&saved, node->redirs, node->redir_cnt) == -1){
                 perror("mysh: fcntl");
-                return 1;
+                return EXIT_ERR;
             }
-            if(apply_redirs(node->redirs, node->redir_cnt) == -1){
-                restore_stdio(&saved);
-                return 1;
+            int rc = (apply_redirs(ctx, node->redirs, node->redir_cnt) == -1) ? EXIT_ERR : EXIT_OK;
+            restore_fds(&saved);
+            return rc;
+        }
+        return EXIT_OK;
+    }
+
+    if(bg || strcmp(exp_argv[0], "exit") != 0){
+        ctx->exit_warned = 0;
+    }
+
+    if(!bg && is_builtin(exp_argv[0])){
+        struct SavedFds saved = {NULL, 0};
+        fflush(stdout);
+        fflush(stderr);
+        if(node->redir_cnt > 0){
+            if(save_redir_fds(&saved, node->redirs, node->redir_cnt) == -1){
+                perror("mysh: fcntl");
+                free_exp_argv(exp_argv, exp_argc);
+                return EXIT_ERR;
+            }
+            if(apply_redirs(ctx, node->redirs, node->redir_cnt) == -1){
+                restore_fds(&saved);
+                free_exp_argv(exp_argv, exp_argc);
+                return EXIT_ERR;
             }
         }
-        int st = run_builtin(ctx, node);
+        int st = run_builtin(ctx, exp_argc, exp_argv);
         int out_err = (fflush(stdout) == EOF) || ferror(stdout);
         clearerr(stdout);
         fflush(stderr);
+        clearerr(stderr);
         if(node->redir_cnt > 0){
-            restore_stdio(&saved);
+            restore_fds(&saved);
         }
-        if(out_err && st == 0 && !ctx->should_exit){
-            fprintf(stderr, "mysh: %s: ошибка записи\n", node->argv[0]);
-            return 1;
+        if(out_err && st == EXIT_OK && !ctx->should_exit){
+            fprintf(stderr, "mysh: %s: ошибка записи\n", exp_argv[0]);
+            free_exp_argv(exp_argv, exp_argc);
+            return EXIT_ERR;
         }
+        free_exp_argv(exp_argv, exp_argc);
         return st;
     }
 
@@ -206,69 +172,75 @@ static int exec_simple(struct ShellCtx *ctx, const struct Node *node, int bg){
     pid_t pid = fork();
     if(pid == -1){
         perror("mysh: fork");
-        return 1;
+        free_exp_argv(exp_argv, exp_argc);
+        return EXIT_ERR;
     }
 
     if(pid == 0){
-        if(ctx->job_control && !ctx->is_subshell){
+        if((ctx->job_control || bg) && !ctx->is_subshell){
             setpgid(0, 0);
-            if(!bg) tcsetpgrp(ctx->tty_fd, getpid());
+            if(ctx->job_control && !bg) tcsetpgrp(ctx->tty_fd, getpid());
         }
         reset_child_signals();
 
         if(bg && !ctx->interactive){
             redirect_devnull_stdin();
         }
-        if(apply_redirs(node->redirs, node->redir_cnt) == -1){
-            _exit(1);
+        if(apply_redirs(ctx, node->redirs, node->redir_cnt) == -1){
+            free_exp_argv(exp_argv, exp_argc);
+            _exit(EXIT_ERR);
         }
         detach_subshell_tty(ctx);
-        if(is_builtin(node->argv[0])){
-            int st = run_builtin(ctx, node);
+        if(is_builtin(exp_argv[0])){
+            int st = run_builtin(ctx, exp_argc, exp_argv);
             int out_err = (fflush(stdout) == EOF) || ferror(stdout);
             fflush(stderr);
-            if(out_err && st == 0 && !ctx->should_exit) _exit(1);
-            _exit(ctx->should_exit ? ctx->exit_code : st);
+            int code = ctx->should_exit ? ctx->exit_code : ((out_err && st == EXIT_OK) ? EXIT_ERR : st);
+            free_exp_argv(exp_argv, exp_argc);
+            _exit(code);
         }
-        exec_external(node);
+        exec_external(exp_argc, exp_argv);
     }
 
-    if(ctx->job_control && !ctx->is_subshell){
+    free_exp_argv(exp_argv, exp_argc);
+
+    if((ctx->job_control || bg) && !ctx->is_subshell){
         setpgid(pid, pid);
     }
 
-    char cmd_str[256];
+    char cmd_str[JOB_STR_BUF_SZ];
     jobs_format_cmd(node, cmd_str, sizeof(cmd_str));
 
     if(bg){
         int id = jobs_add(pid, &pid, 1, JOB_RUNNING, cmd_str);
         report_bg_job(ctx, id, pid);
-        return 0;
+        return EXIT_OK;
     }
 
     return jobs_wait_fg(ctx, pid, &pid, 1, cmd_str);
 }
 
 static int exec_subshell(struct ShellCtx *ctx, const struct Node *node, int bg){
+    ctx->exit_warned = 0;
     fflush(NULL);
     pid_t pid = fork();
     if(pid == -1){
         perror("mysh: fork");
-        return 1;
+        return EXIT_ERR;
     }
 
     if(pid == 0){
-        if(ctx->job_control && !ctx->is_subshell){
+        if((ctx->job_control || bg) && !ctx->is_subshell){
             setpgid(0, 0);
-            if(!bg) tcsetpgrp(ctx->tty_fd, getpid());
+            if(ctx->job_control && !bg) tcsetpgrp(ctx->tty_fd, getpid());
         }
         reset_child_signals();
 
         if(bg && !ctx->interactive){
             redirect_devnull_stdin();
         }
-        if(apply_redirs(node->redirs, node->redir_cnt) == -1){
-            _exit(1);
+        if(apply_redirs(ctx, node->redirs, node->redir_cnt) == -1){
+            _exit(EXIT_ERR);
         }
         detach_subshell_tty(ctx);
         int st = exec_node(ctx, node->child, 0);
@@ -277,17 +249,17 @@ static int exec_subshell(struct ShellCtx *ctx, const struct Node *node, int bg){
         _exit(ctx->should_exit ? ctx->exit_code : st);
     }
 
-    if(ctx->job_control && !ctx->is_subshell){
+    if((ctx->job_control || bg) && !ctx->is_subshell){
         setpgid(pid, pid);
     }
 
-    char cmd_str[256];
+    char cmd_str[JOB_STR_BUF_SZ];
     jobs_format_cmd(node, cmd_str, sizeof(cmd_str));
 
     if(bg){
         int id = jobs_add(pid, &pid, 1, JOB_RUNNING, cmd_str);
         report_bg_job(ctx, id, pid);
-        return 0;
+        return EXIT_OK;
     }
 
     return jobs_wait_fg(ctx, pid, &pid, 1, cmd_str);
@@ -304,13 +276,14 @@ static void abort_spawned(const pid_t *pids, int spawned){
 }
 
 static int exec_pipeline(struct ShellCtx *ctx, const struct Node *node, int bg){
+    ctx->exit_warned = 0;
     int count = node->cmd_cnt;
-    if(count <= 0) return 0;
+    if(count <= 0) return EXIT_OK;
 
     pid_t *pids = (pid_t*)calloc((size_t)count, sizeof(pid_t));
     if(!pids){
         perror("mysh: calloc");
-        return 1;
+        return EXIT_ERR;
     }
 
     pid_t pgid = 0;
@@ -325,7 +298,7 @@ static int exec_pipeline(struct ShellCtx *ctx, const struct Node *node, int bg){
                 if(prev_read != -1) close(prev_read);
                 if(spawned > 0) abort_spawned(pids, spawned);
                 free(pids);
-                return 1;
+                return EXIT_ERR;
             }
         }
 
@@ -338,21 +311,21 @@ static int exec_pipeline(struct ShellCtx *ctx, const struct Node *node, int bg){
             if(pfd[1] != -1) close(pfd[1]);
             if(spawned > 0) abort_spawned(pids, spawned);
             free(pids);
-            return 1;
+            return EXIT_ERR;
         }
 
         if(pid == 0){
-            if(ctx->job_control && !ctx->is_subshell){
+            if((ctx->job_control || bg) && !ctx->is_subshell){
                 pid_t target_pgid = (pgid == 0) ? getpid() : pgid;
                 setpgid(0, target_pgid);
-                if(!bg) tcsetpgrp(ctx->tty_fd, target_pgid);
+                if(ctx->job_control && !bg) tcsetpgrp(ctx->tty_fd, target_pgid);
             }
             reset_child_signals();
 
             if(prev_read != -1){
-                if(dup2(prev_read, STDIN_FILENO) == -1){
+                if(dup2_retry_exec(prev_read, STDIN_FILENO) == -1){
                     perror("mysh: dup2");
-                    _exit(1);
+                    _exit(EXIT_ERR);
                 }
                 close(prev_read);
             } else if(bg && !ctx->interactive){
@@ -361,9 +334,9 @@ static int exec_pipeline(struct ShellCtx *ctx, const struct Node *node, int bg){
 
             if(pfd[1] != -1){
                 close(pfd[0]);
-                if(dup2(pfd[1], STDOUT_FILENO) == -1){
+                if(dup2_retry_exec(pfd[1], STDOUT_FILENO) == -1){
                     perror("mysh: dup2");
-                    _exit(1);
+                    _exit(EXIT_ERR);
                 }
                 close(pfd[1]);
             }
@@ -372,33 +345,42 @@ static int exec_pipeline(struct ShellCtx *ctx, const struct Node *node, int bg){
             const struct Node *stage = node->cmds[i];
 
             if(stage->type == NODE_SUBSHELL){
-                if(apply_redirs(stage->redirs, stage->redir_cnt) == -1){
-                    _exit(1);
+                if(apply_redirs(ctx, stage->redirs, stage->redir_cnt) == -1){
+                    _exit(EXIT_ERR);
                 }
                 int st = exec_node(ctx, stage->child, 0);
                 fflush(stdout);
                 fflush(stderr);
                 _exit(ctx->should_exit ? ctx->exit_code : st);
             } else if(stage->type == NODE_SIMPLE){
-                if(apply_redirs(stage->redirs, stage->redir_cnt) == -1){
-                    _exit(1);
+                int exp_argc = 0;
+                char **exp_argv = NULL;
+                expand_argv(ctx, stage, &exp_argc, &exp_argv);
+                if(apply_redirs(ctx, stage->redirs, stage->redir_cnt) == -1){
+                    free_exp_argv(exp_argv, exp_argc);
+                    _exit(EXIT_ERR);
                 }
-                if(is_builtin(stage->argv[0])){
-                    int st = run_builtin(ctx, stage);
+                if(exp_argc == 0){
+                    free_exp_argv(exp_argv, exp_argc);
+                    _exit(EXIT_OK);
+                }
+                if(is_builtin(exp_argv[0])){
+                    int st = run_builtin(ctx, exp_argc, exp_argv);
                     int out_err = (fflush(stdout) == EOF) || ferror(stdout);
                     fflush(stderr);
-                    if(out_err && st == 0 && !ctx->should_exit) _exit(1);
-                    _exit(ctx->should_exit ? ctx->exit_code : st);
+                    int code = ctx->should_exit ? ctx->exit_code : ((out_err && st == EXIT_OK) ? EXIT_ERR : st);
+                    free_exp_argv(exp_argv, exp_argc);
+                    _exit(code);
                 }
-                exec_external(stage);
+                exec_external(exp_argc, exp_argv);
             }
-            _exit(1);
+            _exit(EXIT_ERR);
         }
 
         pids[i] = pid;
         spawned++;
         if(pgid == 0) pgid = pid;
-        if(ctx->job_control && !ctx->is_subshell){
+        if((ctx->job_control || bg) && !ctx->is_subshell){
             setpgid(pid, pgid);
         }
         if(prev_read != -1) close(prev_read);
@@ -410,14 +392,14 @@ static int exec_pipeline(struct ShellCtx *ctx, const struct Node *node, int bg){
         }
     }
 
-    char cmd_str[256];
+    char cmd_str[JOB_STR_BUF_SZ];
     jobs_format_cmd(node, cmd_str, sizeof(cmd_str));
 
     if(bg){
         int id = jobs_add(pgid, pids, count, JOB_RUNNING, cmd_str);
         report_bg_job(ctx, id, pids[count - 1]);
         free(pids);
-        return 0;
+        return EXIT_OK;
     }
 
     int st = jobs_wait_fg(ctx, pgid, pids, count, cmd_str);
@@ -426,14 +408,15 @@ static int exec_pipeline(struct ShellCtx *ctx, const struct Node *node, int bg){
 }
 
 static int exec_bg_wrapper(struct ShellCtx *ctx, const struct Node *node){
+    ctx->exit_warned = 0;
     fflush(NULL);
     pid_t pid = fork();
     if(pid == -1){
         perror("mysh: fork");
-        return 1;
+        return EXIT_ERR;
     }
     if(pid == 0){
-        if(ctx->job_control && !ctx->is_subshell){
+        if(!ctx->is_subshell){
             setpgid(0, 0);
         }
         reset_child_signals();
@@ -447,15 +430,15 @@ static int exec_bg_wrapper(struct ShellCtx *ctx, const struct Node *node){
         _exit(ctx->should_exit ? ctx->exit_code : st);
     }
 
-    if(ctx->job_control && !ctx->is_subshell){
+    if(!ctx->is_subshell){
         setpgid(pid, pid);
     }
 
-    char cmd_str[256];
+    char cmd_str[JOB_STR_BUF_SZ];
     jobs_format_cmd(node, cmd_str, sizeof(cmd_str));
     int id = jobs_add(pid, &pid, 1, JOB_RUNNING, cmd_str);
     report_bg_job(ctx, id, pid);
-    return 0;
+    return EXIT_OK;
 }
 
 static int exec_and_or(struct ShellCtx *ctx, const struct Node *node, int bg){
@@ -467,14 +450,14 @@ static int exec_and_or(struct ShellCtx *ctx, const struct Node *node, int bg){
     if(ctx->should_exit || ctx->interrupted) return st;
 
     if(node->op == TOK_AND){
-        if(st == 0){
+        if(st == EXIT_OK){
             st = exec_node(ctx, node->right, 0);
             ctx->last_status = st;
         }
         return st;
     }
     if(node->op == TOK_OR){
-        if(st != 0){
+        if(st != EXIT_OK){
             st = exec_node(ctx, node->right, 0);
             ctx->last_status = st;
         }
@@ -503,5 +486,5 @@ int exec_node(struct ShellCtx *ctx, const struct Node *node, int bg){
     if(node->type == NODE_PIPE) return exec_pipeline(ctx, node, bg);
     if(node->type == NODE_AND_OR) return exec_and_or(ctx, node, bg);
     if(node->type == NODE_LIST) return exec_list(ctx, node, bg);
-    return 1;
+    return EXIT_ERR;
 }
